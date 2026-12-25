@@ -10,11 +10,11 @@
 #   python quantize_rwkv7.py model.pth --bits 8 -o model.Q8_0.gguf
 #
 # Recommended general-purpose settings (defaults for all models and bit widths):
-#   --preset symbols --body-dual --feedback-span full --reverse-feedback --high-first --activation-correction 0.125 --projection-scale
+#   --preset tools --body-dual --feedback-span full --reverse-feedback --high-first --activation-correction 0.125 --projection-scale
 # These settings work well in general, though individual models or bit widths may benefit from tuning.
 #
 # P3 is on by default. It jointly scales g2 with the attention output projection and ln2 with the FFN key
-# projection without adding inference parameters. To reproduce the defaults from before P3:
+# projection without adding inference parameters. To disable it:
 #   python quantize_rwkv7.py model.pth --bits 4 --no-projection-scale -o unscaled.Q4_K.gguf
 # Try --rkv-scale (shared ln1 scaling) and --ffn-scale search (FFN hidden channels) separately or together:
 #   python quantize_rwkv7.py model.pth --projection-scale --rkv-scale --ffn-scale search -o extended.Q4_K.gguf
@@ -22,20 +22,23 @@
 #   python quantize_rwkv7.py model.pth --bits 4 --auto-scale -o auto.Q4_K.gguf
 # Add --measure-kl to report full-model calibration KL (nats/token) in the final JSON without changing the weights.
 
-# Use 0.25 correction, or reproduce the 85-text preset with only direct and forward feedback candidates per row:
+# Use 0.25 correction, or select the 85-text preset with only direct and forward feedback candidates per row:
 #   python quantize_rwkv7.py model.pth --bits 5 --activation-correction 0.25 -o quarter.Q5_K.gguf
-#   python quantize_rwkv7.py model.pth --no-projection-scale --no-reverse-feedback --no-high-first --no-activation-correction -o previous.Q4_K.gguf
+#   python quantize_rwkv7.py model.pth --preset symbols --no-projection-scale --no-reverse-feedback --no-high-first --no-activation-correction -o previous.Q4_K.gguf
 # --no-activation-correction disables quantized prefix replay; --activation-correction 0 keeps replay without correcting weights.
 # CUDA Graphs accelerate repeated superblock fitting by default. Use --no-fit-graph if unsupported.
 # --no-body-dual also disables reverse feedback, high-first ordering, activation correction and P3 by default.
-# Reproduce the legacy 77-text preset with segmented feedback and no per-row selection:
+# Select the 77-text preset with segmented feedback and no per-row selection:
 #   python quantize_rwkv7.py model.pth --preset pretrain --no-body-dual --feedback-span 1024 -o legacy.gguf
 # --feedback-span full spans the entire row, even for widths like 2560. Large matrices take more time and GPU memory.
 # A numeric limit selects the largest power of two that divides the input width and does not exceed the limit.
 #
 # Q4/Q5/Q6 use Q6_K embeddings; Q8 uses Q8_0. All modes jointly fit emb with ln0 and head with ln_out.
-# All bit widths use 85 independent built-in calibration texts by default (symbols, 55,361 positions). No external corpus is required.
-# For the previous 77 texts, use --preset pretrain or --length 51955. Existing output files are never overwritten.
+# All bit widths use 89 independent built-in calibration texts by default (tools, 60,420 positions). No external corpus is required.
+# Use --preset symbols to omit the four extra tool dialogues. Prefer preset names: token totals change when texts are edited.
+# Append a whole UTF-8 file to the preset. Add BOS once, then reset state every 65,536 positions:
+#   python quantize_rwkv7.py model.pth --append-calibration rwkv7-calibration-v6.txt -o augmented.gguf
+# For 77 texts, use --preset pretrain. Existing output files are never overwritten.
 # For 45 texts, use --preset multilingual-v2. For the original 33 plus new prose, use --preset extended-pretrain.
 # Previous 41-text preset: python quantize_rwkv7.py model.pth --preset multilingual -o v1.gguf
 # Previous 33-text preset: python quantize_rwkv7.py model.pth --preset extended -o old.gguf
@@ -48,7 +51,7 @@
 pip install torch triton numpy gguf==0.19.0
 python quantize_rwkv7.py model.pth -o model.gguf
 Default: Q4_K body and output, Q6_K embedding jointly fit with ln0;
-All bit widths default to 85 independent texts (symbols, 55361 positions),
+All bit widths default to 89 independent texts (tools, 60420 positions),
 per-row selection with full-row forward, reverse and high-energy-first
 feedback, a 0.125 correction from decoded prefix activations, and P3
 projection scaling for attention output and FFN key.
@@ -490,9 +493,9 @@ The next morning the stationmaster opened the case with a small brass key, moved
 )
 
 
-# Independent original documents. Each has exactly 511 World tokens before BOS.
+# Lengths record the actual World token count including BOS, not a target size.
 ARTICLES = (
-    r"""On the last Thursday in March a woman came into my father's shop with a violin case under one arm and a paper bag full of spoons under the other. She put the spoons on the counter first. They made a sound like a small crowd applauding at the end of a long speech.
+    (r"""On the last Thursday in March a woman came into my father's shop with a violin case under one arm and a paper bag full of spoons under the other. She put the spoons on the counter first. They made a sound like a small crowd applauding at the end of a long speech.
 
 "Do you buy silver?"
 
@@ -522,8 +525,8 @@ I knew exactly where it was. Every morning for as long as I could remember, my f
 
 My sister held it to the light. "That's odd," she said. "Look at the sail."
 
-The dent I remembered was still there. What I had taken for a patch of tarnish was a small engraved date, and the date was my birthday.""",
-    r"""港口旧址考察记
+The dent I remembered was still there. What I had taken for a patch of tarnish was a small engraved date, and the date was my birthday.""", 512),
+    (r"""港口旧址考察记
 
 旧海关大楼是一座三层砖木建筑，正门朝西，门楣上刻着一八九六年的字样。若从今天的街道看过去，很难理解当初为什么要把最漂亮的一面留给一堵仓库的后墙。直到我们在档案馆找到那张手绘的航道图，才发现脚下这条街在一百年前还是河床。
 
@@ -531,13 +534,16 @@ The dent I remembered was still there. What I had taken for a patch of tarnish w
 
 图纸右下角密密麻麻写着十几行小字，其中有一句提到，因新码头尚未竣工，旅客须在浮桥换乘小艇。同行的建筑师用铅笔在透明纸上描出浮桥的轮廓，又把它叠到一张现代测绘图上。桥的另一头恰好落在市立剧院的售票处。
 
-La antigua aduana, construida a finales del siglo XIX, conserva una escalera de madera que comunica las oficinas con la galería del primer piso. En la pared norte todavía pueden verse las marcas de dos inundaciones. La más alta, fechada en noviembre de 1911, se encuentra a casi dos metros del suelo.
+档案袋里还有一张折成四折的西班牙文说明页。建筑师指着第二段最后一行，让我记下那几个蓝色的数字：
 
-El edificio dejó de funcionar como aduana en 1936 y durante varias décadas sirvió de almacén. Las obras de restauración comenzaron en 1987. Al retirar el revestimiento de la fachada, los trabajadores descubrieron una serie de números pintados en azul sobre los ladrillos. Según los planos de la época, indicaban el nivel del agua en centímetros.
+«La antigua aduana, construida a finales del siglo XIX, conserva una escalera de madera que comunica las oficinas con la galería del primer piso. En la pared norte todavía pueden verse las marcas de dos inundaciones. La más alta, fechada en noviembre de 1911, se encuentra a casi dos metros del suelo.
 
-如今站在二楼的长廊上，能看到一排梧桐树和来往的电车。只有下过大雨，路面的积水才会倒映出拱门的影子。
-那时候，船就停在二楼的窗户正下面。""",
-    r"""# 最小二乘迭代的收敛速度
+El edificio dejó de funcionar como aduana en 1936 y durante varias décadas sirvió de almacén. Las obras de restauración comenzaron en 1987. Al retirar el revestimiento de la fachada, los trabajadores descubrieron una serie de números pintados en azul sobre los ladrillos. Según los planos de la época, indicaban el nivel del agua en centímetros.»
+
+我们绕到北墙，粉刷层剥落的地方露出了半个“8”。往下数五皮砖，又有一个“5”。两处相距三十厘米。建筑师把卷尺贴在墙上，我退到街对面拍照。照片放大以后才看清，两个数字右边都还剩下一小截蓝弧，原来是被灰浆盖住的零。
+
+回程的电车在剧院门口停了一站。我坐在靠窗的位置，隔着一排梧桐，正好能平视海关大楼门前那几级通往水面的石阶。""", 654),
+    (r"""# 最小二乘迭代的收敛速度
 
 设 $A\in\mathbb{R}^{m\times n}$ 列满秩，$b\in\mathbb{R}^m$。考虑无约束问题
 \[
@@ -555,21 +561,24 @@ $$x_{k+1}=x_k-\eta A^\top(Ax_k-b)$$
 \]
 两端的绝对值均小于一，命题得证。
 
-当初始误差沿收缩最慢的特征方向时，上界取等号。令两个端点的收缩因子绝对值相等，得到最优固定步长 $\eta=2/(L+\mu)$。若 $\mu=1,L=9$，则步长为 0.2，两个方向的误差分别乘以 0.8 和 −0.8。前者保持符号，后者逐步交替；两者的渐近收敛因子均为 $(L-\mu)/(L+\mu)$。注意，范数收敛并不要求误差逐分量单调。""",
-    r"""Variación estacional del ruido subacuático en un lago somero
+当初始误差沿收缩最慢的特征方向时，上界取等号。令两个端点的收缩因子绝对值相等，得到最优固定步长 $\eta=2/(L+\mu)$。若 $\mu=1,L=9$，则步长为 0.2，两个方向的误差分别乘以 0.8 和 −0.8。前者保持符号，后者逐步交替；两者的渐近收敛因子均为 $(L-\mu)/(L+\mu)$。注意，范数收敛并不要求误差逐分量单调。""", 512),
+    (r"""Variación estacional del ruido subacuático en un lago somero
 
-Resumen. Durante dos inviernos consecutivos registramos el sonido en seis puntos situados a distintas profundidades. Tras ajustar por la velocidad del viento, la mediana de la potencia en la banda de 80 a 250 Hz disminuyó 6,4 dB al formarse la capa de hielo. Los impulsos de alta frecuencia fueron más frecuentes en las dos horas posteriores a la puesta del sol. Su aparición guardó mayor relación con la rapidez del enfriamiento que con la temperatura mínima diaria.
+Resumen. Durante dos inviernos consecutivos registramos el sonido en seis puntos situados a distintas profundidades. Tras ajustar por la velocidad del viento y la hora, el nivel medio en la banda de 80 a 250 Hz disminuyó 6,4 dB al formarse la capa de hielo. Los impulsos de alta frecuencia fueron más frecuentes en las dos horas posteriores a la puesta del sol. Su aparición guardó mayor relación con la rapidez del enfriamiento que con la temperatura mínima diaria.
 
 Métodos. Los equipos grabaron a 48 kHz con una resolución de 24 bits. Se corrigió la deriva de cada reloj por interpolación lineal entre dos pulsos de sincronización. En el segundo invierno se excluyeron las estaciones S2 y S5 por filtraciones de agua. Dividimos la señal en intervalos disjuntos de 30 s y estimamos la densidad espectral de potencia mediante ventanas de Hann de 4096 muestras con un solapamiento del 50 %.
 
-El modelo mixto incluyó un intercepto aleatorio por estación y efectos fijos del viento, la hora y la presencia de hielo. Para conservar la dependencia temporal, en las 2000 réplicas de remuestreo se seleccionaron días completos y no intervalos aislados.
+Integramos la densidad espectral entre 80 y 250 Hz antes de convertir cada estimación a decibelios (referencia: 1 µPa²). El modelo mixto incluyó un intercepto aleatorio por estación y efectos fijos del viento, la hora, el invierno y la presencia de hielo. En cada una de las 2000 réplicas de remuestreo se seleccionaron días completos dentro de cada invierno. Para un día dado se conservaron juntos los registros de todas las estaciones: una misma racha de viento podía afectar a varios hidrófonos.
 
 Resultados. En la estación menos profunda, un pico próximo a 120 Hz desapareció al apagar una bomba del puerto. La exclusión de esa banda redujo la diferencia estimada en 0,3 dB sin alterar su signo.
 
 Discusión. Un aumento del alcance de propagación al anochecer podría explicar el máximo observado sin que aumentara el número de fracturas. Una red de receptores sincronizados permitiría localizar cada evento a partir de las diferencias entre los tiempos de llegada.
 
-Figura 3a. Espectrogramas antes y después de la congelación del lago. Las zonas blancas indican intervalos sin datos. Ambos paneles utilizan la misma escala de color.""",
-    r"""Residents on both sides of the border will be able to use the same ticket on local trains from Monday, following a two-year trial that attracted nearly 40,000 passengers.
+Figura 3a. Espectrogramas de S1 en las 24 h anteriores y posteriores al cierre de la cubierta de hielo. La línea horizontal de 120 Hz se interrumpe durante la parada de la bomba. Los huecos blancos corresponden a pérdidas de señal y se excluyeron del cálculo; no representan periodos de silencio.""", 621),
+    (r"""Cross-border rail pass goes on sale Monday
+Transport desk | Friday, 16:30
+
+Residents on both sides of the border will be able to use the same ticket on local trains from Monday, following a two-year trial that attracted nearly 40,000 passengers.
 
 The new pass, which costs €29 a month for adults and €14.50 for students, covers services at 37 stations. It cannot be used on international express trains. Passengers who already hold an annual ticket can apply for a partial refund online or at a staffed station.
 
@@ -577,18 +586,17 @@ The new pass, which costs €29 a month for adults and €14.50 for students, co
 
 The regional transport authority said it was in talks with both operators about extending the timetable. A decision is expected in September.
 
+Encadré pratique • Où acheter son titre de transport ?
+
 À partir de lundi, les distributeurs automatiques proposeront le nouvel abonnement dans les deux langues. Pour les voyageurs qui ne disposent pas d'un téléphone compatible, une carte rechargeable sera disponible aux guichets. La première carte est gratuite. En cas de perte, son remplacement sera facturé cinq euros.
 
 Les associations d'usagers demandent également un renforcement du service le dimanche et une meilleure coordination avec les autocars interurbains. Selon la présidente du comité local, certaines correspondances ne laissent que trois minutes pour changer de quai.
 
-利用者の声
+現地の日本語情報誌から｜通勤者の声
 「朝の通勤が楽になるのはありがたいですが、駅までのバスが少ないので、結局車を使うことになりそうです」と、郊外に住む会社員は話している。鉄道会社によると、来月から主要な駅で自転車を預けることができるようになるという。
 
-運行情報（平日）
-中央駅発　06:12、06:42、07:02、07:22、07:42
-空港行きの始発列車は３番線から発車します。工事期間中は西口のエレベーターが使えません。大きな荷物をお持ちの方は東口をご利用ください。
-お問い合わせ：案内所（年中無休）""",
-    r"""#include <cassert>
+編集部にも「国境の駅で一度改札を出る必要がありますか」という問い合わせが寄せられた。両社の窓口に確認したところ、普通列車ならそのまま乗り通せる。ただし、同じホームから発車する国際特急には新しい定期券は使えない。券売機では列車名の横にある「R」の表示が目印だ。""", 562),
+    (r"""#include <cassert>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -636,9 +644,12 @@ int main() {
     assert(!wire::parse_frame("-1:x"));
     assert(!wire::parse_frame("12"));
     assert(!wire::parse_frame(":bad"));
-    return 0; // all passed
-}""",
-    r"""// router.test.mjs
+    // The decimal header itself can overflow even with an empty payload.
+    assert(!wire::parse_frame("9999999999999999999999999999999999999999:"));
+    assert(wire::parse_frame("3:a:b0:"sv)->consumed == 5);
+    return 0;
+}""", 577),
+    (r"""// router.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -682,10 +693,13 @@ test('pagination accepts positive decimal integers only', () => {
   assert.equal(pageNumber(readQuery('?page=42&page=2')), 42);
 });
 
-test('empty', () => {
-  assert.equal(readQuery('/').size, 0);
-});""",
-    r"""## Streaming summaries with bounded memory
+test('distinguish an absent key from a blank field', () => {
+  const fields = readQuery('/?draft&tag=&tag=a%2Bb');
+  assert.equal(fields.has('missing'), false);
+  assert.deepEqual(fields.get('draft'), ['']);
+  assert.deepEqual(fields.get('tag'), ['', 'a+b']);
+});""", 573),
+    (r"""## Streaming summaries with bounded memory
 
 Use `RunningStats` to combine measurements from independent files. Each worker keeps only a count, a mean and a sum of squared deviations (M2). Merge partial results before computing the variance. Averaging the per-file variances loses the variation between files.
 
@@ -707,6 +721,9 @@ class RunningStats:
 
     def merge(self, rhs: "RunningStats") -> None:
         if rhs.n == 0:
+            return
+        if self.n == 0:
+            self.n, self.mean, self.m2 = rhs.n, rhs.mean, rhs.m2
             return
         # 二つのグループの平均値の差を補正する。
         total = self.n + rhs.n
@@ -736,13 +753,15 @@ assert isclose(a.variance, 50 / 3)
 | right  | 1     | 10   | 0  |
 | merged | 4     | 4    | 50 |
 
-> **Precision:** Floating-point addition is not associative. To reproduce results across runs, keep the merge order fixed. For a population variance, divide M2 by the total count rather than the count minus one. Do not round the intermediate means to the precision of the display.""",
+The single observation in the right file has no sample variance. Dropping that file would change the mean from 4 to 2. Its contribution to M2 comes entirely from the difference between the two means: (10 − 2)² × 3 × 1 / 4 = 48.
+
+For reproducible parallel runs, fix both the partition boundaries and the reduction tree. Merging partials as workers finish makes the last few bits depend on scheduling.""", 579),
 )
 
 
 # Short prompts with substantive follow-ups, not copied model completions.
 DIALOGUES = (
-    r"""User: A bag contains 4 red, 3 blue and 2 green tiles. Draw three. Given exactly two colors appear, what's the chance that blue is repeated? Compare sampling with and without replacement. Prove which probability is larger.
+    (r"""User: A bag contains 4 red, 3 blue and 2 green tiles. Draw three. Given exactly two colors appear, what's the chance that blue is repeated? Compare sampling with and without replacement. Prove which probability is larger.
 
 Assistant: <think>
 Without replacement each unordered triple of distinct tiles has the same probability. Exactly two colors means one pair and one singleton, and the color of the pair is unique. The counts grouped by the repeated color are
@@ -764,8 +783,10 @@ The denominator before cancellation is $486$ out of $9^3=729$ equally likely dra
 
 The difference comes from the relative weights of the colors, not the ordering convention. Without replacement the ordered count for a blue pair contains $3\cdot2$ rather than $3^2$. The corresponding correction factors for red, blue and green are $3/4$, $2/3$ and $1/2$. Thus excluding identical tiles penalizes green pairs most and red pairs least. These factors compare ordered pairs of tiles of the same color.
 </think>
-**With replacement** gives the larger probability: $1/3$ versus $18/55$ without replacement, a difference of $1/165$.""",
-    r"""User: 仓库盘点。序号相同的是重复上报。报废扣库存，调拨只改仓位。算每个仓位的结存。
+**With replacement** gives the larger probability: $1/3$ versus $18/55$ without replacement, a difference of $1/165$.
+
+The condition singles out a pair, not a random tile. Without replacement, a blue pair and a nonblue singleton can be chosen in $\binom32(4+2)=18$ ways. Red has 30 such triples and green has 7. With replacement, the corresponding weights are $3^2\cdot6=54$, $4^2\cdot5=80$ and $2^2\cdot7=28$. Only in the second list does blue have exactly one third of the total weight.""", 616),
+    (r"""User: 盘点前导了份流水。手持机断网重传过，同一序号只入账一次。报废品已经搬出库了，帮我算算 A、B 两个仓位各该有多少件。
 序号,仓位,动作,数量
 101,A,期初,38
 102,B,期初,12
@@ -797,8 +818,8 @@ Assistant: B 的账面变成 11，差异缩小到 +1；A 仍是 −1。此时总
 
 User: 能据此断定 107 记错了吗？
 
-Assistant: 不能。把 104 的实际调拨量从 9 改成 10 也能得到同样的结存。要区分这两种情况，得查对应的出库单和签收记录。""",
-    r"""User: Merge sorted readings into half-open time bins. Python one pass, no empty bins. Pairs are (second, value); return (start, count, mean). Handle timestamps before zero. Use O(1) space, reject out-of-order readings and support iterators that cannot be rewound.
+Assistant: 不能。盘点只能确定从 A 到 B 净调了 6 件。104 发 10 件、107 退 4 件，和 104 发 9 件、107 退 3 件，都符合实盘。先调出两笔调拨的收货扫描记录，尤其要核对 104 的两次上报有没有对应两次实物交接。""", 579),
+    (r"""User: My Python reader yields (second, value) pairs from a pipe. Seconds are signed integers relative to a trigger, so some are negative. Can you yield (start, count, mean) for each nonempty interval [start, start + width), aligned to zero? I can’t buffer the readings. Flag a timestamp that goes backwards.
 
 Assistant: ```python
 def bins(rows, width):
@@ -844,10 +865,10 @@ User: Why not use int(t / width)?
 
 Assistant: It truncates toward zero. For t = -1 and width = 5 that gives bin 0 instead of -5. Floor division also avoids converting large integer timestamps to floats.
 
-User: Switch to bins centered on multiples of five for integer seconds.
+User: Our trigger display actually labels bins by their centers at …, −5, 0, 5, … . Does that change which bin gets −3?
 
-Assistant: Replace the key with `((t + 2) // 5) * 5`. Bin 0 now spans −2 through 2, bin 5 spans 3 through 7. The first output field is the center, not the start.""",
-    r"""User: 本地化这四条界面文案，译成日语。保留变量、换行和快捷键。
+Assistant: At width 5, −3 still goes to −5. The reading that moves is −2: it now belongs to the bin centered at zero. For integer seconds and odd widths use `key = ((t + width // 2) // width) * width`. Label the first output field `center` and test both sides of zero: −3, −2, 2, 3 should map to −5, 0, 0, 5.""", 580),
+    (r"""User: 本地化这四条界面文案，译成日语。保留变量、换行和快捷键。
 open=Open {name}
 saved=Saved at {time}
 quota={used} of {limit} MB used
@@ -874,44 +895,59 @@ Assistant: 「frei」是剩余，不是已用。应写「32 von 128 MB belegt」
 
 User: 剩余量显示百分比，法语怎么写？给两种数值。
 
-Assistant: 已用 32 MB 时，剩余 96/128 = 75 %，写「75 % disponibles」。已用 48 MB 时，剩余 80/128 = 62,5 %。法语小数用逗号，百分号前留不换行空格。
+Assistant: 已用 32 MB 时写「Espace libre : 75 %」，已用 48 MB 时写「Espace libre : 62,5 %」。法语小数用逗号，百分号前用不换行空格。
 
-User: 空格的码点？
+User: 在窄屏上百分号还是掉到下一行。我们把翻译放在 JSON 里，写了 &nbsp;。
 
-Assistant: U+00A0，HTML 写作 &nbsp;。""",
-    r"""System: You are a rail booking assistant. Quote before booking. Confirm the route, fare and passenger count.
-<tools>
-{"name":"search","parameters":{"from":"str","to":"str","date":"YYYY-MM-DD"}}
-{"name":"reserve","parameters":{"train":"str","adults":"int","children":"int"}}
+Assistant: 翻译组件按纯文本输出，不会解析 HTML 实体。在 JSON 源文件里用 Unicode 转义：
+
+```json
+{"quota_free":"Espace libre\u00a0: {percent}\u00a0%"}
+```
+
+这里传入的是已经按法语地区格式化的数字字符串，例如 `"62,5"`。如果调用方传入的值已经包含百分号，模板就只保留占位符，否则会显示两个百分号。""", 650),
+    (r"""System: <tools>
+[{"name":"search","description":"Return fares per passenger in local currency. Times are local.","parameters":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"date":{"type":"string","format":"date"}},"required":["from","to","date"]}},
+{"name":"reserve","description":"Hold seats on a quoted departure after confirmation. No payment is taken.","parameters":{"type":"object","properties":{"offer_id":{"type":"string"},"adults":{"type":"integer","minimum":1},"children":{"type":"integer","minimum":0}},"required":["offer_id","adults","children"]}}]
 </tools>
 
-User: Elm to Bay, June 8, 2027. Two adults, one child. Cheapest direct train arriving by noon?
+User: We're going from Elm to Bay on June 8, 2027. Two adults and a child. What's the cheapest direct train that gets us there by noon?
 
-Assistant: <tool_call>{"name":"search","arguments":{"from":"Elm","to":"Bay","date":"2027-06-08"}}</tool_call>
+Assistant: <tool_call>
+{"name":"search","arguments":{"from":"Elm","to":"Bay","date":"2027-06-08"}}
+</tool_call>
 
-Tool: {"currency":"EUR","fares":["adult","child"],"trains":[
+User: <tool_response>
+{"currency":"EUR","fares":["adult","child"],"trains":[
 {"id":"R8","dep":"07:55","arr":"10:18","changes":1,"prices":[21,9]},
 {"id":"S4","dep":"08:30","arr":"11:52","changes":0,"prices":[26,13]},
 {"id":"D2","dep":"09:15","arr":"12:06","changes":0,"prices":[19,8]},
-{"id":"X3","dep":"09:40","arr":"11:35","changes":0,"prices":[31,0]}]}
+{"id":"X3","offer_id":"X3-20270608-FAM","dep":"09:40","arr":"11:35","changes":0,"prices":[31,0]}]}
+</tool_response>
 
 Assistant: <think>R8 changes once; D2 arrives late. S4: 2×26+13=65. X3: 2×31+0=62.</think>
-X3 is cheapest at €62. Book X3, Elm to Bay, June 8 at 09:40, two adults and one child?
+I'd take X3. The adult fare is higher than on S4, but your child travels free, so you pay €62 instead of €65. Shall I hold three seats for two adults and one child on X3 from Elm to Bay, June 8, 09:40–11:35?
 
-User: Yes, reserve X3.
+User: Yes, please.
 
-Assistant: <tool_call>{"name":"reserve","arguments":{"train":"X3","adults":2,"children":1}}</tool_call>
+Assistant: <tool_call>
+{"name":"reserve","arguments":{"offer_id":"X3-20270608-FAM","adults":2,"children":1}}
+</tool_call>
 
-Tool: {"status":"held","reference":"BF92","seats":["6A","6B","6C"],"expires":"2027-06-02T18:00:00+02:00"}
+User: <tool_response>
+{"status":"held","reference":"BF92","seats":["6A","6B","6C"],"expires":"2027-06-02T18:00:00+02:00"}
+</tool_response>
 
-Assistant: X3 seats 6A–6C are held under BF92 until 18:00 (UTC+2) on June 2. Payment is still required.
+Assistant: I've held seats 6A, 6B and 6C under reference **BF92**. No payment has been taken. The hold expires at 18:00 (UTC+2) on June 2.
 
-User: Is June 2 the travel date?
+User: June 2? I thought you booked us for the 8th.
 
-Assistant: June 2 is the payment deadline. Travel: June 8, 09:40–11:35.""",
-    r"""System: You are a PostgreSQL reviewer. Give a corrected query.
+Assistant: Your train leaves Elm on **June 8 at 09:40**. June 2 is the deadline to pay the €62 and keep those seats.""", 704),
+    (r"""System: You are a PostgreSQL reviewer. Give a corrected query.
 
-User: Net March 2026 sales per customer (UTC), including customers without orders. One order can have multiple refunds. What's wrong with SUM(o.total - r.amount) after a left join? Tables: customers(id), orders(id, customer_id, placed_at timestamptz, total), refunds(order_id, amount).
+User: My March 2026 customer report is overstating sales. I'm using SUM(o.total - r.amount) after a left join. A single order can have several refunds. We report orders placed in March (UTC), less every refund recorded against those orders, even in April. Customers without orders should show zero.
+
+Schema: customers(id), orders(id, customer_id, placed_at timestamptz, total), refunds(order_id, amount).
 
 Assistant: <think>A $90 order with refunds of $20 and $5 produces rows (90,20) and (90,5). The proposed sum is 70 + 85 = 155, but the net sale is 90 - 25 = 65. An order without refunds has a null amount; subtracting null produces null and SUM ignores it. COALESCE alone fixes the second problem but not the first.
 
@@ -919,7 +955,7 @@ Aggregating credits by order_id makes the join one-to-one for refunded orders. A
 
 Check: A has the order above; B has none; C has two $40 orders, one fully refunded. Expected totals: A = 65, B = 0, C = 40. The sum is 105, equal to gross sales of 170 less refunds of 65.
 </think>
-Aggregate refunds **before** joining, then handle both missing refunds and missing sales.
+A $90 order with two refunds of $20 and $5 contributes $70 + $85 = $155 to your sum. It should contribute $65. Aggregate refunds **by order** first. Keep the date bounds in the join so customers with no March orders survive.
 
 ```sql
 WITH credit AS (
@@ -934,8 +970,10 @@ LEFT JOIN orders o ON o.customer_id = c.id
  AND o.placed_at <  TIMESTAMPTZ '2026-04-01 00:00+00'
 LEFT JOIN credit r ON r.order_id = o.id
 GROUP BY c.id;
-```""",
-    r"""System: You are a command-line assistant. Diagnose from the transcript. Keep changes local to this project.
+```
+
+Avoid SUM(DISTINCT o.total): two different $90 orders would count as one. Use both in a regression test: give only the first order the two refunds above. Expected net: $65 + $90 = $155. Add a second customer whose only order was placed at 00:00 UTC on April 1; their March total must be zero.""", 655),
+    (r"""System: You are a command-line assistant. Diagnose from the transcript. Keep changes local to this project.
 
 User: Why does my test pass from the repo but fail in CI?
 $ pwd
@@ -974,17 +1012,21 @@ The parentheses isolate the directory change. The second run starts only if the 
 
 User: New failure: 'ascii' codec can't decode byte 0xc5 in position 0. File starts with c5 81 c3 b3 64 c5 ba.
 
-Assistant: Those bytes encode Łódź in UTF-8. Set the encoding explicitly in the CSV reader:
+Assistant: Those bytes encode Łódź in UTF-8. Since the name starts at byte zero, a default DictReader would eat the first city as a header. For a headerless two-column file, keep your existing City type and read the rows explicitly:
 
 ```python
-with path.open("r", encoding="utf-8", newline="") as stream:
-    rows = list(csv.DictReader(stream))
+import csv
+
+def read_cities(path):
+    with path.open("r", encoding="utf-8", newline="") as stream:
+        return [City(name=name, country=country)
+                for name, country in csv.reader(stream)]
 ```
 
 User: Could I ignore decoding errors?
 
-Assistant: That could turn Łódź into d under ASCII. Keep strict decoding so the test catches corrupted names. The correct byte sequence has seven bytes but only four code points. Test both lengths if the input format has a strict byte limit.""",
-    r"""System: 你是编辑。根据采访记录核对稿件，保留事实和出处。
+Assistant: Under ASCII, ignoring errors turns Łódź into d. The row still has two columns and the import appears to succeed. Keep strict UTF-8 decoding and assert the actual city name, not just the row count.""", 566),
+    (r"""System: 你是编辑。根据采访记录核对稿件，保留事实和出处。
 
 Q: 记录：
 馆长：去年借阅 24 万册次，今年到 9 月底 21 万。去年同期是 18 万。
@@ -1012,14 +1054,14 @@ A: ```json
 ]
 ```
 
-Q: 四季度还要借出多少才能超过去年？
+Q: 标题能写成“再借三万册就能打破去年纪录”吗？
 
-A: 若上述统计数字精确到册次，至少还需 30,001 册次。""",
+A: 先别用。“纪录”得有历年数据才能判断。按采访给的整数算，再借 3 万册次只是追平去年；如果馆长说的是四舍五入后的数，连追平的门槛也算不准。发稿前请馆方提供两个未取整的数：去年全年借阅册次、今年截至 9 月 30 日的借阅册次。""", 602),
 )
 
 # Standalone texts modeled on the genres observed after BOS, not generated samples.
 TECHNICAL = (
-    r"""**Student:** My least-squares solver returns zero residual on the training points, but the coefficients change sign when I print the inputs to six decimal places. How can a perfect fit be unstable?
+    (r"""**Student:** My least-squares solver returns zero residual on the training points, but the coefficients change sign when I print the inputs to six decimal places. How can a perfect fit be unstable?
 
 **Professor:** Consider the two-column design
 \[
@@ -1040,8 +1082,8 @@ For any nonzero $\epsilon$, the minimum is zero at $x_2=\delta/\epsilon$, $x_1=2
 
 **Student:** Which prediction should I trust?
 
-**Professor:** At a new row $(1,1+t)$ the predicted response is $2+t\delta/\epsilon$. Interpolation with $|t|\le|\epsilon|$ amplifies the error in $\delta$ by at most one. At fixed nonzero $t$, extrapolation becomes arbitrarily sensitive as the original design collapses. A confidence band for the fitted curve should reflect this dependence on the location of the new individual measurement point.""",
-    r"""Question. A nearest-neighbor random walk on $\{0,1,\ldots,N\}$ moves right with probability $p$ and left with probability $q=1-p$, where $0<p<1$. Both endpoints are absorbing. Starting at $i$, find the probability of absorption at $N$ and the expected time to absorption.
+**Professor:** At a new row $(1,1+t)$ the predicted response is $2+t\delta/\epsilon$. Interpolation with $|t|\le|\epsilon|$ amplifies the error in $\delta$ by at most one. At fixed nonzero $t$, extrapolation becomes arbitrarily sensitive as the original design collapses. Take $\epsilon=10^{-6}$ and perturb $\delta$ by $10^{-6}$. At $t=\epsilon$ the prediction changes by a millionth; at $t=1$ it changes by one. Same fit, same rounding error, entirely different consequences for the forecast.""", 550),
+    (r"""Question. A nearest-neighbor random walk on $\{0,1,\ldots,N\}$ moves right with probability $p$ and left with probability $q=1-p$, where $0<p<1$. Both endpoints are absorbing. Starting at $i$, find the probability of absorption at $N$ and the expected time to absorption.
 
 Solution. Let $\tau$ be the first visit to either endpoint. Conditional on survival, a run of $N$ right steps in the next $N$ trials guarantees absorption. Thus $\Pr_i(\tau>kN)\le (1-p^N)^k$, so the mean is finite.
 
@@ -1056,8 +1098,8 @@ For the mean duration $m_i$, the corresponding equation contains a source term:
 $$m_i=1+p m_{i+1}+q m_{i-1},\qquad m_0=m_N=0.$$
 When $p\ne q$, a particular solution is $-i/(p-q)$. Adding a multiple of the harmonic function $h_i$ enforces the right boundary condition, yielding $m_i=(Nh_i-i)/(p-q)$. At zero drift the linear ansatz fails. The second difference of $m_i$ must equal $-2$, and the unique quadratic satisfying both boundary values is $i(N-i)$.
 
-As a check, with $N=2$ and $i=1$, exactly one step is required regardless of the bias. For a second check, take $p=2/3$, $N=3$, $i=1$. Then $r=1/2$, $h_1=4/7$, and $m_1=15/7$. Both values satisfy the two original recurrences at the starting point.""",
-    r"""Separating instrumental broadening from unresolved rotation
+As a check, with $N=2$ and $i=1$, exactly one step is required regardless of the bias. For a second check, take $p=2/3$, $N=3$, $i=1$. Then $r=1/2$, $h_1=4/7$, and $m_1=15/7$. Both values satisfy the two original recurrences at the starting point.""", 512),
+    (r"""Separating instrumental broadening from unresolved rotation
 
 We extracted spectra in concentric elliptical annuli and measured the width of an isolated emission line near 656.3 nm. Individual exposures were put on a common logarithmic wavelength grid before combination. On this grid a small Doppler shift is approximately a translation, with $\Delta v=c\,\Delta\ln\lambda$. Interpolation correlates adjacent bins; treating them as independent narrows the formal interval on the fitted width.
 
@@ -1071,8 +1113,8 @@ The correction would differ for a centrally concentrated source, since the relev
 
 We tested this approximation by constructing a model cube at four times the native spatial sampling, shifting a narrow template according to the measured velocity field and convolving each wavelength plane with the seeing kernel. The simulated cube was then binned and fitted with the same procedure as the observations. Convolving a map of fitted dispersions instead would omit the variance of the local centroids.
 
-Plot: The solid curve shows the aperture-integrated profile. The dashed curve includes instrumental broadening and the resolved velocity gradient but no intrinsic width. Residuals in the lower panel are divided by the estimated standard deviation of each spectral bin. The two shaded intervals were excluded from the fit because they overlap weak sky lines. Wavelengths are quoted in vacuum throughout; mixing air and vacuum wavelengths would shift the inferred centroid without producing a comparable change in dispersion. Check the calibration lines for asymmetry before interpreting broad wings.""",
-    r"""The pooled estimate points in the wrong direction
+Figure 4. The solid curve shows the aperture-integrated profile. The dashed curve includes instrumental broadening and the resolved velocity gradient but no intrinsic width. Residuals in the lower panel are divided by the estimated standard deviation of each spectral bin. The two shaded intervals were excluded from the fit because they overlap weak sky lines. The shaded band around the dashed curve propagates uncertainty in the seeing. Changing s from 0.5 to 0.6 arcsec alone lowers the inferred intrinsic width from 31.9 to 25.0 km s⁻¹. This change is larger than the formal fit error of 1.8 km s⁻¹.""", 538),
+    (r"""The pooled estimate points in the wrong direction
 
 A regional freight operator ran two dispatch policies on a mixture of urban and rural routes. The dispatchers could override the proposed assignment, so the final allocation was not randomized. The outcome was whether a parcel reached the depot before the last outbound connection.
 
@@ -1094,8 +1136,8 @@ Two limitations remain. First, only ten rural deliveries used the standard polic
 
 For the next trial we would randomize dispatch policy within route and shift, record overrides separately, and retain the original assignments for the primary comparison. If several parcels share a vehicle, uncertainty estimates must account for their common departure time.
 
-A dispatcher asked whether shipping twice as many parcels on each vehicle would halve the variance of the estimate. Suppose the correlation between outcomes on the same vehicle is 0.20 and vehicle loads are equal. Ten parcels then have a design effect of 1 + 9 × 0.20 = 2.8. With twenty parcels the factor rises to 4.8. The effective sample size per vehicle rises from 3.57 to 4.17, not to 7.14. Funding more independent vehicle departures would be a better investment.""",
-    r"""逆流换热器的端差与可辨识性
+A dispatcher asked whether shipping twice as many parcels on each vehicle would halve the variance of the estimate. Suppose the correlation between outcomes on the same vehicle is 0.20 and vehicle loads are equal. Ten parcels then have a design effect of 1 + 9 × 0.20 = 2.8. With twenty parcels the factor rises to 4.8. The effective sample size per vehicle rises from 3.57 to 4.17, not to 7.14. At a fixed number of departures, the variance therefore falls by about 14%, not 50%. A second departure carrying ten parcels would instead double the effective sample size if it were independent of the first. Whether to pay for it depends on the cost of another vehicle relative to the cost of loading ten more parcels.""", 564),
+    (r"""逆流换热器的端差与可辨识性
 
 某台逆流换热器运行稳定，热流体从 150 ℃ 降到 90 ℃，冷流体从 30 ℃ 升到 110 ℃。已知两侧均无相变，忽略散热，热侧热容量流率为 4 kW/K。有人认为冷侧出口温度超过热侧出口温度，测量结果必然有误。
 
@@ -1107,8 +1149,10 @@ A dispatcher asked whether shipping twice as many parcels on each vehicle would 
 
 仅凭这组稳态数据，不能把传热能力下降归因于某一侧结垢。管内对流、管壁导热、管外对流和污垢热阻以串联形式进入总热阻。即便知道面积，也只能由一次工况反推出它们的总和。
 
-可在冷侧流量固定时改变热侧流量。若热侧换热系数满足 h=Cṁ⁰·⁸，且其余热阻近似不变，以 1/(UA) 对 ṁ⁻⁰·⁸ 作图，应得到一条直线。斜率反映热侧对流的贡献，截距仍包含冷侧、壁面及污垢各项，不能直接当作污垢热阻。各工况还应检查冷热侧的热量闭合误差，排除仪表漂移和环境散热的影响。""",
-    r"""標本化周波数を変えると、なぜピークが移動するのか。
+可在冷侧流量固定时改变热侧流量。若热侧换热系数满足 h=Cṁ⁰·⁸，且其余热阻近似不变，以 1/(UA) 对 ṁ⁻⁰·⁸ 作图，应得到一条直线。斜率反映热侧对流的贡献，截距仍包含冷侧、壁面及污垢各项，不能直接当作污垢热阻。
+
+现场复核时，冷侧流量计独立测得的热容量流率为 2.85 kW/K。按这个读数，冷侧只吸收了 228 kW，比热侧少 12 kW，相当于热侧负荷的 5%。先把四支温度探头的记录和流量读数对齐到同一稳态时间窗，再查仪表偏差和散热。若仍用前面反算的 3 kW/K 去做热平衡，两侧必然都是 240 kW，哪怕流量计从头到尾都没接上。""", 623),
+    (r"""標本化周波数を変えると、なぜピークが移動するのか。
 
 回転機の振動を測定したところ、標本化周波数が 48 kHz のときに 17 kHz、44.1 kHz のときに 13.1 kHz の鋭いピークが現れた。回転数と負荷は一定で、センサーも交換していない。
 
@@ -1118,10 +1162,10 @@ A dispatcher asked whether shipping twice as many parcels on each vehicle would 
 
 注意すべき点はフィルターの位置である。いったん標本化してしまうと、折り返した成分と実際に存在する 17 kHz の成分を、後段のデジタルフィルターだけで分離することはできない。
 
-追加試験では、標本化周波数を固定したまま入力周波数を少しずつ上げる。例えば 48 kHz で記録しながら、信号発生器の出力を 30 kHz から 32 kHz まで掃引すれば、見かけのピークは 18 kHz から 16 kHz まで逆向きに移動する。この勾配の符号は、単一のスペクトルからは得られない情報である。実機では、入力振幅を一定に保ち、各周波数での減衰量も記録する。位相差も同時に測る。""",
-    r"""Commissioning note: phase-sensitive detection of a weak optical signal
+追加試験では、標本化周波数を固定したまま入力周波数を少しずつ上げる。例えば 48 kHz で記録しながら、信号発生器の出力を 30 kHz から 32 kHz まで掃引すれば、見かけのピークは 18 kHz から 16 kHz まで逆向きに移動する。ただし、この試験で確認できるのは測定系が折り返しを生じることまでである。回転機が実際に 31 kHz の振動を出しているかどうかは、96 kHz で収録した実機のデータで判断する。さらにセンサーの代わりに終端抵抗をつないでも同じ線が残るなら、機械を分解する前に増幅器への電気的な回り込みを調べる。""", 566),
+    (r"""Commissioning note: phase-sensitive detection of a weak optical signal
 
-The detector output is modeled as v(t) = A cos(ωt + φ) + b + n(t), where b varies slowly compared with one modulation period. The reference generator supplies two unit-amplitude waveforms, cos(ωt) and −sin(ωt). Multiplying by each reference and averaging over an integer number of periods gives X = A cos φ / 2 and Y = A sin φ / 2 in the absence of noise. The minus sign in the second reference sets the phase convention.
+The detector output is modeled as v(t) = A cos(ωt + φ) + b + n(t), where b varies slowly compared with one modulation period. The reference generator supplies two unit-amplitude waveforms, cos(ωt) and −sin(ωt). Multiplying by each reference and averaging over an integer number of periods gives X = A cos φ / 2 and Y = A sin φ / 2 for constant b and zero noise. The minus sign in the second reference sets the phase convention.
 
 During alignment the instrument reported X = −3.0 mV and Y = 4.0 mV. With the normalization above, the peak amplitude is 2√(X² + Y²) = 10.0 mV and the phase is atan2(4,−3) ≈ 126.87°. Taking the ordinary arctangent of Y/X would place the signal in the wrong quadrant. Check whether the front panel already applies a factor of two or reports RMS amplitude before comparing these values with a scope trace.
 
@@ -1129,8 +1173,8 @@ A small frequency mismatch changes the result qualitatively. For a rectangular i
 
 The magnitude display also reads positive with the shutter closed. If the two quadratures are independent, zero-mean Gaussian variables with equal variance σ², their radius has a Rayleigh distribution with mean σ√(π/2). Subtracting that mean from every reading is not a general bias correction. For repeated measurements at a stable phase, average the signed quadratures first and compute the magnitude once.
 
-A useful diagnostic is to reverse the optical modulation while leaving the electrical reference unchanged. The optical contribution changes sign; coherent pickup from the reference cable does not, provided that the reversal leaves the coupling path intact. Half the difference of the complex readings isolates the reversing component. Half their sum estimates the stationary background. Perform this subtraction before converting to polar coordinates: phase angles that straddle the branch cut cannot safely be averaged as ordinary real numbers. Repeating the reversal in the opposite order helps identify a slow baseline drift or a switching transient during the measurement.""",
-    r"""Ausgleichung eines geschlossenen Nivellementzuges
+A useful diagnostic is to reverse the optical modulation while leaving the electrical reference unchanged. The optical contribution changes sign; coherent pickup from the reference cable does not, provided that the reversal leaves the coupling path intact. Half the difference of the complex readings isolates the reversing component. Half their sum estimates the stationary background. Perform this subtraction before converting to polar coordinates: phase angles that straddle the branch cut cannot safely be averaged as ordinary real numbers. For a drifting baseline we used four equally spaced readings in the order +, −, −, +. With Z = X + iY, the estimator (Z₁ − Z₂ − Z₃ + Z₄)/4 cancels both a constant offset and a linear drift. Discard the settling interval after each switch; the sign pattern does not cancel a transient tied to the switch itself.""", 570),
+    (r"""Ausgleichung eines geschlossenen Nivellementzuges
 
 Beim geometrischen Nivellement wurde der Ausgangspunkt A über die Zwischenpunkte B und C erneut erreicht. Die beobachteten Höhenunterschiede betragen +2,438 m, −0,716 m und −1,710 m. Die Summe sollte für einen geschlossenen Zug null sein. Der Widerspruch beträgt somit +12 mm.
 
@@ -1142,12 +1186,12 @@ folgt vᵢ = −λsᵢ. Mit einer Gesamtlänge von 4,0 km ergibt sich λ = 3 mm/
 
 Die zusätzlichen Dezimalstellen dienen nur der rechnerischen Kontrolle. Sie bedeuten nicht, dass die Höhen auf ein Zehntelmillimeter genau bestimmt wurden. Insbesondere liefert eine einzige unabhängige Bedingung kaum eine Grundlage für die Beurteilung der Zuverlässigkeit einzelner Messungen.
 
-Ein grober Fehler kann sich auf alle drei ausgeglichenen Abschnitte verteilen. Zur Kontrolle empfiehlt sich eine weitere direkte Verbindung zwischen zwei Punkten des Netzes. Erst der Vergleich mehrerer Schleifenschlüsse erlaubt es, verdächtige Strecken separat nachzumessen.""",
+Ein grober Fehler kann sich auf alle drei ausgeglichenen Abschnitte verteilen. Zur Kontrolle empfiehlt sich eine weitere direkte Verbindung zwischen zwei Punkten des Netzes. Erst der Vergleich mehrerer Schleifenschlüsse erlaubt es, verdächtige Strecken separat nachzumessen.""", 512),
 )
 
 
 PRACTICE = (
-    r"""《南津行舟記》卷下校勘札記
+    (r"""《南津行舟記》卷下校勘札記
 
 「自石門而南，行十三里，至白沙渡。」甲本作「十三」，乙、丙兩本同作「三十」。舊校以二本合證，徑改甲本。今按：乙本第十四葉末行脫「潮退始可涉」五字，丙本亦脫；乙本補刻之「涉」字誤入次行「舟」字之下，丙本所收旁注位置恰與之合。丙本當出於乙本補刻之後，未可據本數定是非。
 
@@ -1155,8 +1199,8 @@ PRACTICE = (
 
 另檢沿江舊圖，石門與白沙之間有上下兩渡，同名而異地。圖旁小字注「下渡去上渡十七里」。十三與三十之差適為十七，疑兩讀所指本非一處。今仍底本作「十三」，出校存異，俟得別本或同時行旅日記再考。
 
-附記：此次覆核所據乙本有初印、後印兩部。初印本版心下方「水」字末筆完好，後印本已有斷痕，兩部字行及魚尾位置悉同，當屬同版異印，不另立本號。凡補版所改而初印可辨者，校記分稱「乙初」「乙後」；殘損漫漶之字則注「闕」，不與原刻空格混同。卷末舊跋所署年月僅為抄跋之時，不據以推定全書刊年。此例各卷皆同。引文所用俗字，除涉異讀者外，一律照底本錄而不改。""",
-    r"""Compte rendu de la fouille du secteur nord
+附記：此次覆核所據乙本有初印、後印兩部。初印本版心下方「水」字末筆完好，後印本已有斷痕，兩部字行及魚尾位置悉同，當屬同版異印，不另立本號。凡補版所改而初印可辨者，校記分稱「乙初」「乙後」；殘損漫漶之字則注「闕」，不與原刻空格混同。卷末舊跋所署年月僅為抄跋之時，不據以推定全書刊年。校記擬作：「十三，乙、丙作三十。按舊圖白沙有二渡，相去十七里，未詳此指何渡。」二渡之說僅出圖注，故不逕增「上」字於「白沙」之前。""", 545),
+    (r"""Compte rendu de la fouille du secteur nord
 
 La tranchée de fondation du mur M12 recoupe le remblai 204 et le sol de terre battue 207. Une mince couche de mortier, conservée au pied du parement oriental, recouvre à la fois le comblement de la tranchée et la surface du sol. Elle ne passe pas sous la première assise. Il s'agit donc probablement d'un dépôt lié à la mise en œuvre du mur et non du lit de pose d'un pavement antérieur.
 
@@ -1166,8 +1210,8 @@ Le mobilier du puits P3 pose un autre problème. Les fragments d'un même pichet
 
 Pour départager ces deux hypothèses, il faudra comparer les traces d'altération des surfaces de fracture et examiner en lame mince les contacts entre les couches. Une croûte de battance continue indiquerait que le sommet du premier dépôt est resté exposé avant l'apport suivant.
 
-Enfin, le plan publié jusqu'ici fait passer la canalisation C8 sous le mur M12. La coupe montre au contraire que le conduit traverse une ouverture ménagée après la construction du mur : les briques sont taillées, les joints interrompus et le mortier de reprise déborde sur les parois du conduit. La similitude des matériaux ne suffit donc pas encore à attribuer ces deux ouvrages à une seule campagne de travaux. Il convient de distinguer la fabrication des briques de leur réemploi.""",
-    r"""الفرق بين تسليم العمل وقبوله في الترجمة التحريرية
+Enfin, le plan publié jusqu'ici fait passer la canalisation C8 sous le mur M12. La coupe montre au contraire que le conduit traverse une ouverture ménagée après la construction du mur : les briques sont taillées, les joints interrompus et le mortier de reprise déborde sur les parois du conduit. Sur le relevé de la coupe est, on distinguera le percement (US 231) du calage du conduit (US 232). La date de fabrication des briques remployées dans le calage ne donne pas celle du percement. La légende du plan sera corrigée en conséquence.""", 532),
+    (r"""الفرق بين تسليم العمل وقبوله في الترجمة التحريرية
 
 ورد في المسودة: «تبدأ مهلة المراجعة عند قبول النسخة النهائية». غير أن النص الأصلي يميز بين اللحظة التي يضع فيها المترجم الملف تحت تصرف المحرر واللحظة التي يقر فيها المحرر بمطابقته للمواصفات. وإذا استعملنا لفظ «القبول» في الموضعين أصبحت المراجعة لاحقة للقرار الذي يفترض أن تستند إليه.
 
@@ -1175,16 +1219,18 @@ Enfin, le plan publié jusqu'ici fait passer la canalisation C8 sous le mur M12.
 
 ويلاحظ هنا أن «التسليم» يصف فعل المرسل، أما «التسلّم» فيصف فعل المتلقي. وقد يقع الفعلان في يومين مختلفين إذا أُرسل الملف في المساء ولم يُفتح إلا في صباح اليوم التالي.
 
-أما عبارة «النسخة النهائية» فتوحي بأن باب التعديل قد أُغلق. لذلك استُعيض عنها بوصف يحدد الغرض من النسخة ولا يستبق نتيجة المراجعة.""",
-    r"""Standby LX 47, sound 18 and the revolve. Hold the lighting change until the letter has actually left her hand. The line about the garden is no longer a reliable cue; she said it a full bar earlier in both runs this afternoon.
+أما عبارة «النسخة النهائية» فتوحي بأن باب التعديل قد أُغلق. لذلك استُعيض عنها بوصف يحدد الغرض من النسخة ولا يستبق نتيجة المراجعة.""", 512),
+    (r"""Act II, scene 3 • Deputy stage manager’s prompt copy
 
-Act II, scene 3. Working copy for the deputy stage manager
+Correction for tonight: strike “garden” as the cue for LX48. She got to that line a whole bar early in both runs. LX47 stays on the conductor.
+
+Page 62, top. Stand by sound 18 and LX47 through 48.
 
 Page 62, bottom. On the second knock, call S18 GO. The first knock comes from the actor behind the flat; the recorded reply should sound farther away. If the practical door sticks, do not repeat the effect. Wait for the latch to move before bringing up the strip of light along the threshold.
 
 Page 63, bar 114. The conductor gives four beats in silence. Take LX47 on the upward sweep into the fourth beat, not on the downbeat of 115. The six-second crossfade is timed to reveal the empty chair just as the strings re-enter. The chair should be visible in silhouette before the face of the clock can be read.
 
-Page 64. The letter falls. LX48 GO. This is a snap to the window special, not a full blackout. The audience must see the envelope lying where the next visitor will put his foot. The earlier version made his discovery look accidental; the director now wants us to know what he is about to do.
+Page 64. Stand by the revolve. Watch her fingers, not the floor. As soon as the letter leaves her hand: LX48 GO. This is a snap to the window special, not a full blackout. The audience must see the envelope lying where the next visitor will put his foot. The earlier version made his discovery look accidental; the director now wants us to know what he is about to do.
 
 Changeover. The return to the kitchen is covered by twelve bars of music. The first eight may be repeated on the conductor's signal. If a repeat is needed, tell the followspot operator before the violin pickup so the entrance is not anticipated. Keep the kitchen practical at its previous level until the actor touches the switch.
 
@@ -1192,8 +1238,8 @@ Continuity note: the envelope used in Act III is the duplicate with the torn cor
 
 Amendment after the dress rehearsal. The offstage clock is now wound by the actor playing the visitor. Its first chime is live; sound 19 supplies the remaining five. Count from the impact of the hammer, not from the start of the winding action. The pause after the sixth stroke belongs to the actor. Do not use it as a cue for the next scene.
 
-Please transfer the pencil marks to the touring copy. The venue cue numbers differ, but the bar numbers refer to the same piano reduction. Keep the original signed cue sheet with the score until both copies have been checked against the final dress rehearsal recording.""",
-    r"""Violins I and II, rehearsal letter F
+Please transfer the pencil marks to the touring copy. The venue cue numbers differ, but the bar numbers refer to the same piano reduction. Keep the original signed cue sheet with the score until both copies have been checked against the final dress rehearsal recording.""", 533),
+    (r"""Violins I and II, rehearsal letter F
 
 In the first edition the slur in bar 86 begins over the second quaver. The engraved parts place it over the first. The difference is audible: in the score the first note completes the preceding figure, whereas in the parts it becomes an accented upbeat to the next phrase. Use the reading in the score for the first statement. At the reprise the bass line has changed and the first note belongs to the new harmony. Keep the longer slur there.
 
@@ -1205,8 +1251,8 @@ At the transition from 6/8 to 3/4 the quaver remains constant. The conductor wil
 
 For the final run, begin four bars before F with the basses alone. Add the violas on the repeat, then the winds. When the first violins return, listen for the release of the suspension rather than the peak of the melody. The balance is right when the change of harmony remains clear with the tune played at full strength.
 
-The printed diminuendo ends at the double bar. Extending it through the rest of the cadence leaves the pizzicato bass without a clear point of arrival. For the recording, mark the last sustained note with its full value and leave the release to the conductor. There will be a separate take of the closing chord for the edit; match the bow distribution and the seating of the brass to the preceding take. The editor needs the decay in the room as well as the attack of the final sustained string chord.""",
-    r"""Informe de conservación. Retrato sobre lienzo
+The printed diminuendo ends at the double bar. Extending it through the rest of the cadence leaves the pizzicato bass without a clear point of arrival. For the recording, mark the last sustained note with its full value and leave the release to the conductor. There will be a separate take of the closing chord for the edit; match the bow distribution and the seating of the brass to the preceding take. The editor needs the decay in the room as well as the attack of the final sustained string chord.""", 512),
+    (r"""Informe de conservación. Retrato sobre lienzo
 
 El examen con luz rasante revela una deformación en diagonal que parte del ángulo inferior izquierdo. La trama se desvía en la misma dirección, mientras que los hilos de la urdimbre conservan una separación casi regular. En el reverso se distinguen dos series de orificios de clavado. La segunda atraviesa una franja de pintura que hoy queda oculta tras el borde del bastidor.
 
@@ -1216,8 +1262,8 @@ Bajo radiación ultravioleta se observa una fluorescencia verdosa bastante unifo
 
 Se propone documentar por separado los límites de la tela, de la preparación y de la capa pictórica. Antes de modificar el formato conviene comparar los cuatro márgenes con las fotografías anteriores al último cambio de bastidor. La eventual recuperación de la manga no justifica reconstruir por analogía una parte del fondo para la que no se conserva evidencia material.
 
-En la ficha de estado se emplearán símbolos distintos para las pérdidas de color, los levantamientos y los antiguos rellenos. Los tres fenómenos coinciden en la parte inferior del cuadro, pero requieren decisiones diferentes. Se adjuntará una imagen de detalle con escala y una toma general que permita localizar el fragmento sin recurrir a las coordenadas del marco actual. El marco podría sustituirse durante el tratamiento.""",
-    r"""Royalty reconciliation for the autumn statement
+En la ficha de estado se emplearán símbolos distintos para las pérdidas de color, los levantamientos y los antiguos rellenos. Los tres fenómenos coinciden en la parte inferior del cuadro, pero requieren decisiones diferentes. Se adjuntará una imagen de detalle con escala y una toma general que permita localizar el fragmento sin recurrir a las coordenadas del marco actual. La esquina inferior izquierda de la tela, y no la del marco desmontable, servirá de origen para las medidas. Así podrá cotejarse el mapa de daños con una nueva fotografía aunque cambie el enmarcado.""", 558),
+    (r"""Royalty reconciliation for the autumn statement
 
 The agreement pays the illustrator 6% of the publisher's net receipts on the first 5,000 copies sold and 8% thereafter. The threshold is cumulative across printings, but excludes complimentary copies. The higher rate applies only to units above the threshold. Returns reverse the royalty originally credited on the returned units.
 
@@ -1227,12 +1273,12 @@ The July sale crosses the threshold after 240 copies. The royalty on those copie
 
 The distributor's summary shows only 340 additional paid copies. Applying the two rates directly to that number would silently treat the returns as cancellations of the most recent sales. It would also assign the July selling price to copies invoiced in the spring. Neither assumption agrees with the contract or the credit note.
 
-An advance of $250 remained unrecouped at the beginning of the period. With no other charges, the amount payable is $40.40. The author account should show the full royalty earned and a separate entry reducing the outstanding advance to zero. Replacing the earned amount with the cash payment would understate cumulative earnings on the next statement.
+An advance of $250 remained unrecouped at the beginning of the period. With no other charges, the amount payable is $40.40. The illustrator’s ledger should show a $290.40 royalty credit and a separate $250 recoupment. Replacing the earned amount with the cash payment would understate cumulative earnings on the next statement.
 
 One remaining discrepancy concerns the foreign edition. The rights department included a translation license fee in the same receipts column as domestic book sales. The subsidiary rights clause allocates a share of that fee independently of the per-copy royalty. No sales figures are available from the licensee, and the license itself conveys no information about the number of copies actually distributed. Move the fee to a separate schedule and do not convert it to equivalent units by dividing by the domestic list price.
 
-Before releasing the statement, attach the spring invoice to the return authorization so the lower rate can be traced without reopening the prior accounting period. Verify the currency of settlement against the original remittance advice before posting the license income.""",
-    r"""口述史整理：同一班末班车的三个时间
+Before releasing the statement, attach the spring invoice to the return authorization so the lower rate can be traced without reopening the prior accounting period. The $40.40 payable above covers domestic sales only. Keep the license payment open until the rights desk supplies the contract split and the remittance currency.""", 532),
+    (r"""口述史整理：同一班末班车的三个时间
 
 第一位受访者说：“那年腊月我在车站值夜班，八点半吹哨，等运煤的车让了道，我们才开出去。”第二位受访者是沿线的邮递员：“八点一刻我就把邮袋交给了押运员，车上连盏灯都没有了。”第三位受访者坚持列车是九点过后离开的，因为他听见了广播里的整点报时。
 
@@ -1240,9 +1286,9 @@ Before releasing the statement, attach the spring invoice to the return authoriz
 
 站务日志在当日二十时二十八分记有“闭塞请求”，二十时四十六分记“邻站承认”。发车栏却有一道斜线，与次页同一位置的记号相接。把两页摊平才看清，原来是装订前画的废栏线。不能把它解释成当晚停运。
 
-后来找到的道口交接簿上，确有一条“二十一时零七分，客车尾灯不明”的记录，车次栏却只填了一个“同”字。它承接的是上行车次还是上一行的值班人姓名，要看原表格的竖线，不能只凭转录稿判断。
+后来找到的道口交接簿上，确有一条“二十一时零七分，客车尾灯不明”的记录，记录旁边还有一个“同”字。转录稿把这个“同”字放在车次栏。调出底片，才看清竖线在字的左边，那里其实是签名栏。同的是值班人，车次一格从头到尾都是空的。
 
-定稿保留三段原话，分别注明说话人的位置。编者按只列出可以互证的先后关系，不为始发时间补写一个看似准确的分钟数。未能核实的车次，在附录中暂列存疑。""",
+定稿保留三段原话，分别注明说话人的位置。编者按只列出可以互证的先后关系，不为始发时间补写一个看似准确的分钟数。未能核实的车次，在附录中暂列存疑。""", 532),
 )
 
 
@@ -2074,12 +2120,15 @@ export function useSearch(term, delay = 180) {
           signal: controller.signal,
           headers: { Accept: "application/json" },
         });
-        if (!res.ok) throw new Error(res.statusText);
+        if (!res.ok) throw new Error(`Search failed (HTTP ${res.status})`);
         const { hits } = await res.json();
+        if (!Array.isArray(hits)) throw new TypeError("Expected a hits array");
         if (id === generation.current) setResult({ state: "ready", hits });
       } catch (error) {
         if (!controller.signal.aborted && id === generation.current) {
-          setResult({ state: "error", hits: [], message: String(error) });
+          setResult(old => ({
+            ...old, state: "error", message: String(error),
+          }));
         }
       }
     }, delay);
@@ -2092,7 +2141,7 @@ export function useSearch(term, delay = 180) {
   }, [term, delay]);
 
   return result;
-}""", 346),
+}""", 378),
 
     (r"""type Frame<T> =
   | { kind: 'reset'; items: readonly T[] }
@@ -2129,7 +2178,14 @@ const rows = new Map([['a', { id: 'a', price: 0 }]]);
 const next = reduceFrame(rows, { kind: 'remove', key: 'b' });
 console.assert(next === rows);
 const empty = reduceFrame(rows, { kind: 'reset', items: [] });
-console.assert(empty.size === 0 && rows.size === 1);""", 356),
+console.assert(empty.size === 0 && rows.size === 1);
+
+const item = rows.get('a')!;
+console.assert(reduceFrame(rows, { kind: 'upsert', item }) === rows);
+const updated = reduceFrame(rows, {
+  kind: 'upsert', item: { ...item, price: 12 },
+});
+console.assert(updated.get('a')?.price === 12 && item.price === 0);""", 441),
 
     (r"""<!doctype html>
 <html lang="fr">
@@ -2251,7 +2307,16 @@ int main() {
     assert(normalize(input) == expected);
     assert(normalize(expected) == expected);
     assert(normalize({}).empty());
-}""", 359),
+    // Avoid comparing endpoints by subtraction: the range can exceed INT64_MAX.
+    assert(normalize({{0, INT64_MAX}, {INT64_MIN, 0}}) ==
+           (std::vector<interval>{{INT64_MIN, INT64_MAX}}));
+    try {
+        normalize({{5, 3}});
+        assert(false && "inverted range accepted");
+    } catch (const std::invalid_argument&) {
+        // Invalid input, not an empty interval.
+    }
+}""", 465),
 
     (r"""package archive;
 
@@ -2274,7 +2339,9 @@ public final class Inventory {
     /**
      * Each barcode labels one physical copy. Keep the last observation,
      * not the first nonempty shelf encountered in the import file.
-     * Serial numbers are unique within the archive.
+     * A blank shelf means the copy was checked out. Filtering before
+     * deduplication would resurrect its previous location. The scanner
+     * issues unique, increasing serials to break ties within one tick.
      */
     public static Map<String, List<String>> byShelf(Stream<Scan> scans) {
         var latest = scans.collect(Collectors.toMap(
@@ -2290,8 +2357,18 @@ public final class Inventory {
             ));
     }
 
+    public static void main(String[] args) {
+        var t = Instant.parse("2026-04-17T09:15:00Z");
+        var result = byShelf(Stream.of(
+            new Scan("", "A12", t, 31),
+            new Scan("R2", "A12", t, 30),
+            new Scan("R2", "A18", t, 32)
+        ).parallel());
+        assert result.equals(Map.of("R2", List.of("A18")));
+    }
+
     private Inventory() {}
-}""", 330),
+}""", 480),
 
     (r"""// Package window computes rolling totals over the last n samples.
 package window
@@ -2329,17 +2406,20 @@ func (w *Window) Push(v int64) (sum int64, count int) {
 	return w.total, w.count
 }
 
-// Values returns a copy in chronological order.
+// Values returns a snapshot in chronological order. After a wrap the
+// oldest sample is at next, not at the beginning of the backing array.
 func (w *Window) Values() []int64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := make([]int64, w.count)
-	start := (w.next + len(w.buf) - w.count) % len(w.buf)
-	for i := range out {
-		out[i] = w.buf[(start+i)%len(w.buf)]
+	if w.count < len(w.buf) {
+		copy(out, w.buf[:w.count])
+		return out
 	}
+	n := copy(out, w.buf[w.next:])
+	copy(out[n:], w.buf[:w.next])
 	return out
-}""", 354),
+}""", 380),
 
     (r"""use std::borrow::Cow;
 
@@ -2380,7 +2460,7 @@ mod tests {
 
     (r"""from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import csv
 import io
 
@@ -2403,10 +2483,18 @@ def read_items(lines: Iterable[str]) -> Iterator[Item]:
     if reader.fieldnames != ["sku", "qty", "price"]:
         raise ValueError("unexpected columns")
     for row in reader:
-        amount = Decimal(row["price"].replace(",", "."))
-        if not amount.is_finite() or amount < 0:
-            raise ValueError(f"line {reader.line_num}: invalid price")
-        yield Item(row["sku"].strip(), int(row["qty"]), amount)
+        if None in row or None in row.values():
+            raise ValueError(f"line {reader.line_num}: expected three fields")
+        sku = row["sku"].strip()
+        try:
+            qty = int(row["qty"])
+            amount = Decimal(row["price"].replace(",", "."))
+        except (ValueError, InvalidOperation) as exc:
+            raise ValueError(f"line {reader.line_num}: malformed number") from exc
+        # Returns carry a negative quantity, never a negative unit price.
+        if not sku or not amount.is_finite() or amount < 0:
+            raise ValueError(f"line {reader.line_num}: invalid SKU or price")
+        yield Item(sku, qty, amount)
 
 
 def test_credit_note():
@@ -2414,9 +2502,10 @@ def test_credit_note():
     items = list(read_items(f))
     assert items[0].sku == "A;07"
     assert [v.subtotal for v in items] == [Decimal("1.01"), Decimal("-0.02")]
-    assert sum(v.subtotal for v in items) == Decimal("0.99")""", 359),
+    assert sum(v.subtotal for v in items) == Decimal("0.99")""", 458),
 
-    (r"""-- SQLite 3: 每个站点按小时输出进站人数。缺测为 NULL，不能当零。
+    (r"""-- SQLite 3: 每站每刻钟上报一次区间客流，时间戳为 UTC 区间起点。
+-- 更正记录覆盖旧值。四个读数齐全才发布小时总量，缺测和零客流要区分。
 WITH RECURSIVE
 hours(t) AS (
     VALUES ('2026-03-01 00:00:00')
@@ -2436,12 +2525,13 @@ dedup AS (
 totals AS (
     SELECT station_id,
            strftime('%Y-%m-%d %H:00:00', measured_at) AS t,
-           sum(passengers) AS entries
+           count(passengers) AS samples,
+           CASE WHEN count(passengers) = 4 THEN sum(passengers) END AS entries
     FROM dedup
     WHERE rn = 1
     GROUP BY station_id, t
 )
-SELECT s.code, h.t, a.entries,
+SELECT s.code, h.t, coalesce(a.samples, 0) AS samples, a.entries,
        a.entries - lag(a.entries) OVER (
            PARTITION BY s.id ORDER BY h.t
        ) AS delta
@@ -2449,7 +2539,7 @@ FROM station AS s CROSS JOIN hours AS h
 LEFT JOIN totals AS a
   ON a.station_id = s.id AND a.t = h.t
 WHERE s.active = 1
-ORDER BY s.code, h.t;""", 331),
+ORDER BY s.code, h.t;""", 399),
 
     (r"""#!/usr/bin/env bash
 # Print a tab-separated manifest. Members may contain spaces, but not
@@ -2532,9 +2622,12 @@ jobs:
     (r"""import { strict as assert } from 'node:assert';
 import test from 'node:test';
 
+// We handle one range only. A null result asks the caller to serve
+// the complete representation, not to emit a partial response.
 function parseRange(raw, size) {
+  if (typeof raw !== 'string') return null;
   if (!Number.isSafeInteger(size) || size <= 0) return null;
-  const m = /^bytes=(\d*)-(\d*)$/.exec(raw.trim());
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(raw.trim());
   if (!m || (!m[1] && !m[2])) return null;
   if (!m[1]) {
     const count = Number(m[2]);
@@ -2550,6 +2643,9 @@ function parseRange(raw, size) {
 }
 
 test('single byte range; inclusive upper bound', () => {
+  assert.deepEqual(parseRange('Bytes=2-4', 8), [2, 4]);
+  assert.equal(parseRange(undefined, 8), null);
+  assert.equal(parseRange('bytes=0-', 0), null);
   for (const [value, expected] of [
     ['0-0', [0, 0]], ['-3', [5, 7]], ['2-', [2, 7]],
     ['-20', [0, 7]], ['6-10', [6, 7]], ['8-', null],
@@ -2557,14 +2653,17 @@ test('single byte range; inclusive upper bound', () => {
   ]) {
     assert.deepEqual(parseRange('bytes=' + value, 8), expected);
   }
-});""", 353),
+});""", 448),
 
-    (r"""#' Summarise a balanced panel by region and quarter
+    (r"""#' Expand an incomplete panel to all region–quarter combinations
 #'
 #' Blank measurements are missing, not zero. Regions with no observations
 #' in a quarter are retained for the plot.
 summarise_panel <- function(d) {
   stopifnot(all(c("region", "qtr", "value") %in% names(d)))
+  # Unobserved levels must survive subsetting after the import.
+  stopifnot(is.factor(d$region), is.factor(d$qtr), is.numeric(d$value),
+            !anyNA(d$region), !anyNA(d$qtr))
   group <- interaction(d$region, d$qtr, drop = FALSE)
   idx <- split(seq_len(nrow(d)), group, drop = FALSE)
   ans <- lapply(idx, function(i) {
@@ -2586,7 +2685,8 @@ out <- summarise_panel(df)
 stopifnot(nrow(out) == 6L,
           out["Nord.Q2", "mean"] == 8,
           out["Sud.Q1", "n"] == 0,
-          is.na(out["Est.Q2", "se"]))""", 360),
+          out["Est.Q1", "n"] == 1, out["Est.Q1", "mean"] == 0,
+          is.na(out["Est.Q2", "se"]))""", 448),
 
     # Documentation, patches and records
     (r"""## Release notes: 2.8.1 (2025-09-04)
@@ -2659,7 +2759,7 @@ diff --git a/test_preview.py b/test_preview.py
 +    assert fields(" a, b \n") == [" a", " b "]
 +    assert fields("") == [""]""", 369),
 
-    (r"""#417 · Export ignores the second timestamp when daylight saving ends
+    (r"""#417 · Export drops the first of two 02:30 readings when the clocks go back
 
 **Environment**: desktop client 4.6.0, Linux, locale de_DE.UTF-8. The
 source is an hourly meter log. The file has a UTC offset on every line.
@@ -2687,7 +2787,12 @@ milliseconds and leave formatting to the last pass.
 
 **Reporter, 16:47** — Please keep the offset in the output as well.
 Our importer has no way to tell which 02:30 came first without it.
-I can verify a nightly build on the original 14-month file.""", 324),
+I can verify a nightly build on the original 14-month file.
+
+**Maintainer, Friday 09:12** — Fixed in 4.6.1-rc2. I added a round-trip
+test that checks the imported UTC instants (00:30Z, 01:30Z, 02:30Z) as
+well as the total. With the old formatter all three rows exported after
+the key change, but two still collapsed on reimport.""", 413),
 
     (r"""openapi: 3.1.0
 info:
@@ -2801,7 +2906,7 @@ By Helen Ward, transport correspondent
 
 The last bus from the east gate of Marden Works leaves at 10.48pm. For the past six months, staff on the evening shift have watched it go by while they were still putting away their tools.
 
-From Monday, the number 16 will stop outside the gate at 11.12pm and again at 11.42pm on weekdays. A connecting service to the villages north of the river will wait for up to eight minutes at the interchange, the council said.
+From Monday, the number 16 will stop outside the gate at 11.12pm and again at 11.42pm on weekdays. The last northbound 42, due to leave the interchange at 11.58pm, will wait up to eight minutes for the second bus, the council said.
 
 The changes follow a petition signed by 613 people. An earlier proposal to divert the airport coach was dropped after drivers pointed out that the railway bridge on Mill Lane was too low for a double-decker.
 
@@ -2809,7 +2914,7 @@ The changes follow a petition signed by 613 people. An earlier proposal to diver
 
 The operator said it would publish passenger counts at the end of the trial in March. A return ticket will cost £4.80. Staff passes issued by the factory will be valid on the connecting bus, but not on the Saturday market shuttle.
 
-Funding for the extra journeys comes from a levy on the neighbouring retail park. The council has not yet decided whether to renew the service beyond the spring.""", 293),
+Funding for the extra journeys comes from a levy on the neighbouring retail park. The council has not yet decided whether to renew the service beyond the spring.""", 300),
 
     (r"""Chapter 14. A Room with Two Doors
 
@@ -2922,7 +3027,9 @@ Ja: 31. Nein: 9. Enthaltungen: 5.
 
 Der geänderte Hauptantrag wird mit 34 Ja-Stimmen bei 8 Gegenstimmen und 3 Enthaltungen angenommen. Die Schlüsselübergabe erfolgt erst nach gemeinsamer Abnahme der Trennwand. Die Kosten für den Einbau eines zweiten Stromzählers trägt die Mieterin.
 
-Anlage 2: Grundriss im Maßstab 1:100, Stand 7. Mai. Die im Entwurf rot markierte Tür ist auf der genehmigten Zeichnung nicht mehr vorgesehen.""", 365),
+Auf Nachfrage von Frau Klein stellt die Vorsitzende klar, dass die Werkstatt den Hof zur Anlieferung befahren, dort aber keine Fahrräder abstellen darf. Herr Vogt übernimmt es, die Grenze der Mietfläche vor der Übergabe gemeinsam mit der Werkstattleitung zu markieren.
+
+Anlage 2: Grundriss im Maßstab 1:100, Stand 7. Mai. Die im Entwurf rot markierte Tür ist auf der genehmigten Zeichnung nicht mehr vorgesehen.""", 449),
 
     (r"""WEBVTT
 
@@ -3184,9 +3291,11 @@ At our table South played low from dummy, won the second spade in hand and immed
 
 Several readers asked why North bothered with Stayman rather than raising directly to game. Look at the four hearts in dummy. Opposite four hearts in the South hand, North would have been interested in a major-suit contract. South’s 2♦ reply denied either four-card major; it promised nothing about diamonds.
 
-A better line attacks clubs from the other side. After winning the second trick, cross to dummy with the ♥K and lead the ♣Q. If East covers, win with the ace. If East plays low, let the queen run. On the actual layout this produces four club tricks without giving up the lead.
+Try it the other way round. Win the second spade with the king, cross to the ♥K and lead the ♣Q. If East covers, win with the ace. If East ducks, let the queen run and lead the ♣10 next.
 
-One detail missing from the traveller: the pair were playing a 15–17 point no-trump. South has exactly 17 high-card points. North adds another ten, including the ace of spades and the king of hearts.""", 399),
+Now count: four clubs, two hearts and two spades. Still only eight! Finish the clubs in hand and lead the ♦K while dummy still has the ♠A. West can take the ace and knock out your spade stopper, but the ♥A gets you back to the ♦Q. Cashing the ♠A before touching diamonds would let West run the suit.
+
+The partnership played a 15–17 point no-trump. South has 17 and North 10; the decision at issue was how to play game, not whether to bid it.""", 456),
 
     (r"""Friday night stitch club • The little windows border
 
@@ -3215,36 +3324,178 @@ Start at the bottom left and read each row from left to right. The two empty col
 
 For the pouch in the photograph I worked seven repeats, leaving six squares clear at either end. That gives a total width of 96 squares. On 16-count linen, working over one thread, the marked section measures six inches.
 
-For a wider border, the two outside rows can be worked in a second colour. I used about ¼ of a skein of navy and a little less than ½ a metre of copper thread for all seven repeats.
+If you’re sorting the beads before you start, count one for each window, not one for each point. Seven repeats take 7 beads, 28 copper stitches and 84 navy stitches. I used about ¼ of a skein of navy and a little less than ½ a metre of copper thread.
 
-If you’re using the metallic floss, cut short lengths. Mine started to fray at the eye of the needle after the third diamond. A tiny knot on the back also showed through the pale fabric, so I tucked the ends under the navy stitches instead.""", 455),
+If you’re using the metallic floss, cut short lengths. Mine started to fray at the eye of the needle after the third diamond. A tiny knot on the back also showed through the pale fabric, so I tucked the ends under the navy stitches instead.""", 470),
 )
 
 
-def short_rows(texts):
-    return tuple((doc, 512) for doc in texts)
+# Rewritten scenarios from the imatrix V6 candidate pool, with synthetic tool results.
+TOOL_DIALOGUES = (
+    (r"""System: <tools>
+[{"name":"order_status","parameters":{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]}},{"name":"track","parameters":{"type":"object","properties":{"waybill":{"type":"string"}},"required":["waybill"]}}]
+</tools>
+
+User: 客户催单，说 ORD789456 签收了，拆开却只有两台显示器。帮我核一下少的那台在哪儿，再写段能直接发给客户的话。别把内部备注贴出去。
+
+Assistant: <tool_call>
+{"name":"order_status","arguments":{"order_id":"ORD789456"}}
+</tool_call>
+
+User: <tool_response>
+{"order_id":"ORD789456","items":[{"sku":"M27","name":"27 英寸显示器","qty":3}],"shipments":[{"waybill":"SF8042","qty":2,"status":"delivered"},{"waybill":"SF8043","qty":1,"status":"in_transit"}],"internal_note":"东仓缺货，余量由南仓调拨"}
+</tool_response>
+
+Assistant: <tool_call>
+{"name":"track","arguments":{"waybill":"SF8043"}}
+</tool_call>
+
+User: <tool_response>
+{"waybill":"SF8043","events":[{"at":"2026-12-23T17:46:00+08:00","event":"已揽收"},{"at":"2026-12-24T05:32:00+08:00","event":"到达苏州分拨中心"}],"eta":"2026-12-25","delivery_slot":null}
+</tool_response>
+
+Assistant: 您好，查到您这笔订单分了两个包裹。已签收的 SF8042 里是两台，第三台单独寄出，运单号是 SF8043。包裹已于 12 月 24 日早上 5:32 到达苏州分拨中心，预计 25 日送达。让您多等了一趟，抱歉。
+
+User: 客户问明天上午能不能装机。按现在的物流信息怎么回？
+
+Assistant: 物流预计 25 日送到，目前还没给出具体时段。要是三台得一起装，建议您等第三台开始派送、跟快递员确认时间后再约师傅。""", 591),
+    (r"""System: <tools>
+[{"name":"referrals","description":"Monthly referral traffic in UTC, grouped by hostname. Pass next unchanged as cursor. A null cursor ends the result set.","parameters":{"type":"object","properties":{"site":{"type":"string"},"month":{"type":"string"},"cursor":{"type":"string"}},"required":["site","month"]}}]
+</tools>
+
+User: I’m reviewing our November 2026 referrals to docs.example.org. Which source had the most purchases per 100 sessions? Leave out anything under example.org and ignore sites with fewer than 100 sessions.
+
+Assistant: <tool_call>
+{"name":"referrals","arguments":{"site":"docs.example.org","month":"2026-11"}}
+</tool_call>
+
+User: <tool_response>
+{"columns":["domain","sessions","purchases"],"rows":[["shop.example.org",307,55],["news.example.net",840,42],["go.example.com",48,7]],"next":"p2+ab/c="}
+</tool_response>
+
+Assistant: <tool_call>
+{"name":"referrals","arguments":{"site":"docs.example.org","month":"2026-11","cursor":"p2+ab/c="}}
+</tool_call>
+
+User: <tool_response>
+{"columns":["domain","sessions","purchases"],"rows":[["forum.example.com",125,10],["guide.example.net",100,7]],"next":null}
+</tool_response>
+
+Assistant: **forum.example.com** led with 8 purchases per 100 sessions. The guide just cleared the cutoff.
+
+| Referrer | Sessions | Purchases | Per 100 |
+|---|---:|---:|---:|
+| forum.example.com | 125 | 10 | 8.0 |
+| guide.example.net | 100 | 7 | 7.0 |
+| news.example.net | 840 | 42 | 5.0 |
+
+I left out shop.example.org (internal) and go.example.com (48 sessions).
+
+User: The slide says “8% of visitors bought something.” Can we say that?
+
+Assistant: No. Ten purchases could include repeat orders, and one visitor can start several sessions. Use “10 purchases from 125 referred sessions.” For a buyer percentage, we’d need distinct buyers and distinct referred visitors over the same period.""", 548),
+    (r"""System: <tools>
+[{"name":"v1_textlanguage","description":"Detect the language of one subtitle. Returns a language code and a confidence score from 0 to 1.","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]
+</tools>
+
+User: Przy imporcie napisów do filmu pomieszały mi się ścieżki. W jakich językach są kwestie „Привет, мир” i „Cześć, świat”? Zwróć tylko tablicę JSON z kodami ISO 639-1, w tej samej kolejności.
+
+Assistant: <tool_call>
+{"name":"v1_textlanguage","arguments":{"text":"Привет, мир"}}
+</tool_call>
+<tool_call>
+{"name":"v1_textlanguage","arguments":{"text":"Cześć, świat"}}
+</tool_call>
+
+User: <tool_response>
+{"text":"Привет, мир","language":"ru","confidence":0.997}
+</tool_response>
+
+User: <tool_response>
+{"text":"Cześć, świat","language":"pl","confidence":0.986}
+</tool_response>
+
+Assistant: ["ru","pl"]
+
+User: A samo „no”? Jeśli pewność jest poniżej 80%, wpisz „und”.
+
+Assistant: <tool_call>
+{"name":"v1_textlanguage","arguments":{"text":"no"}}
+</tool_call>
+
+User: <tool_response>
+{"text":"no","language":"es","confidence":0.42,"alternatives":["en","it","pl"]}
+</tool_response>
+
+Assistant: ["und"]
+
+User: To fragment zdania „No dobrze, chodźmy już”. Sprawdź całą kwestię. Do pliku SRT potrzebuję tekstu bez żadnych zmian, a kod języka zapiszę osobno.
+
+Assistant: <tool_call>
+{"name":"v1_textlanguage","arguments":{"text":"No dobrze, chodźmy już"}}
+</tool_call>
+
+User: <tool_response>
+{"text":"No dobrze, chodźmy już","language":"pl","confidence":0.994}
+</tool_response>
+
+Assistant: {"language":"pl","text":"No dobrze, chodźmy już"}""", 564),
+    (r"""System: <tools>
+[{"name":"update_settings","parameters":{"type":"object","properties":{"profile":{"type":"string"},"audio_level":{"type":"integer"},"subtitle_language":{"type":"string"},"display_brightness":{"type":"integer"}},"required":["profile"]}},{"name":"set_rating_limit","parameters":{"type":"object","properties":{"profile":{"type":"string"},"rating":{"type":"string"}},"required":["profile","rating"]}}]
+</tools>
+
+User: En el perfil «Sala», pon el volumen al 50 %, el brillo al 70 % y los subtítulos en inglés. Limita también las películas a PG-13.
+
+Assistant: <tool_call>
+{"name":"update_settings","arguments":{"profile":"Sala","audio_level":50,"display_brightness":70,"subtitle_language":"en"}}
+</tool_call>
+
+User: <tool_response>
+{"ok":true,"profile":"Sala","applied":{"audio_level":50,"display_brightness":70,"subtitle_language":"en"}}
+</tool_response>
+
+Assistant: <tool_call>
+{"name":"set_rating_limit","arguments":{"profile":"Sala","rating":"PG-13"}}
+</tool_call>
+
+User: <tool_response>
+{"ok":false,"error":{"code":"PIN_REQUIRED","message":"Confirm on the TV"},"current_rating":null}
+</tool_response>
+
+Assistant: El perfil «Sala» ya tiene el volumen al 50 %, el brillo al 70 % y los subtítulos en inglés. **El límite PG-13 no está activo.** Para confirmar el cambio, introduce el PIN en el televisor.
+
+User: ¿Te paso el PIN por aquí?
+
+Assistant: No, introdúcelo en el televisor. No hace falta que me lo envíes.
+
+User: Al final cancelé la confirmación. ¿Tengo que volver a ajustar los subtítulos?
+
+Assistant: No. El televisor confirmó los subtítulos en inglés en la primera operación. Solo quedó pendiente el límite de edad. Hasta que lo actives, el perfil «Sala» seguirá sin filtro de clasificación.""", 506),
+)
 
 
 BASE = ((CALIBRATION_TEXT.strip(), 8192),)
-MIXED = BASE + short_rows(ARTICLES + DIALOGUES)
-EXTENDED = MIXED + short_rows(TECHNICAL + PRACTICE)
+MIXED = BASE + ARTICLES + DIALOGUES
+EXTENDED = MIXED + TECHNICAL + PRACTICE
 MULTILINGUAL = EXTENDED + tuple((doc, 1024) for doc in NEMOTRON)
 MULTILINGUAL_V2 = MULTILINGUAL + tuple((doc, 2048) for doc in NEMOTRON_V2)
 PRETRAIN_77 = MULTILINGUAL_V2 + PRETRAIN
-DEFAULT_PRESET = "symbols"
+SYMBOLS_85 = PRETRAIN_77 + SYMBOLS
+DEFAULT_PRESET = "tools"
 PRESETS = {
     "base": BASE,
-    "articles": BASE + short_rows(ARTICLES),
-    "dialogues": BASE + short_rows(DIALOGUES),
+    "articles": BASE + ARTICLES,
+    "dialogues": BASE + DIALOGUES,
     "mixed": MIXED,
-    "technical": MIXED + short_rows(TECHNICAL),
-    "practice": MIXED + short_rows(PRACTICE),
+    "technical": MIXED + TECHNICAL,
+    "practice": MIXED + PRACTICE,
     "extended": EXTENDED,
     "multilingual": MULTILINGUAL,
     "multilingual-v2": MULTILINGUAL_V2,
     "extended-pretrain": EXTENDED + PRETRAIN,
     "pretrain": PRETRAIN_77,
-    "symbols": PRETRAIN_77 + SYMBOLS,
+    "symbols": SYMBOLS_85,
+    "tools": SYMBOLS_85 + TOOL_DIALOGUES,
 }
 
 
@@ -3281,6 +3532,10 @@ def sequences(args, table):
         if any(len(row) < 2 for row in rows):
             raise ValueError("--no-bos would leave an empty sequence")
         rows = [row[1:] for row in rows]
+    if getattr(args, "append_calibration", None):
+        # Keep the original whitespace. Split IDs, not text: a boundary may bisect UTF-8.
+        ids = encode_text(args.append_calibration.read_bytes().decode("utf8"), table)
+        rows.extend(ids[int(args.no_bos):].split(65536))
     return rows
 
 
@@ -3326,7 +3581,7 @@ def probes(args, table):
     return encode_text("\n\n".join(d.strip() for d in docs), table, args.length)
 
 
-def encode_text(text, table, length, exact=False):
+def encode_text(text, table, length=None, exact=False):
     # RWKV World: greedy longest byte prefix, not character-wise splitting.
     lengths = {}
     for token in table:
@@ -3337,8 +3592,10 @@ def encode_text(text, table, length, exact=False):
     b = text.encode()
     ids = [0]
     i = 0
-    while len(ids) < length:
+    while length is None or len(ids) < length:
         if i >= len(b):
+            if length is None:
+                break
             raise ValueError(
                 f"Calibration input provides {len(ids)} positions; need {length}. Supply additional files or reduce --length."
             )
@@ -4723,7 +4980,7 @@ def parse_args(argv=None):
     group.add_argument(
         "--preset",
         choices=tuple(PRESETS),
-        help="symbols (default): 85 texts, including 8 symbol examples; pretrain: the original 77",
+        help="tools (default): 89 texts, including 4 extra tool dialogues; symbols: 85; pretrain: 77",
     )
     group.add_argument(
         "--calibration",
@@ -4735,6 +4992,10 @@ def parse_args(argv=None):
         "--tokens",
         type=Path,
         help=".pt tensor [T], [B,T] or list of independent rows, each starting with 0",
+    )
+    parser.add_argument(
+        "--append-calibration", type=Path,
+        help="Append a UTF-8 file to the preset as independent 65536-position rows (one initial BOS per file)",
     )
     parser.add_argument(
         "--length",
@@ -4891,16 +5152,17 @@ def parse_args(argv=None):
         parser.error("--refit-scales requires --bits 4 or 5")
     if args.preset is None and not args.tokens and not args.calibration:
         # Preserve the original CLI for explicit short prefixes of the base text.
-        args.preset = {
-            None: DEFAULT_PRESET,
-            16384: "mixed",
-            24576: "extended",
-            32768: "multilingual",
-            40960: "multilingual-v2",
-            35571: "extended-pretrain",
-            51955: "pretrain",
-            55361: "symbols",
-        }.get(args.length)
+        if args.length is None:
+            args.preset = DEFAULT_PRESET
+        elif args.length > BASE[0][1]:
+            matches = [name for name, docs in PRESETS.items()
+                       if sum(size for _, size in docs) == args.length]
+            if len(matches) != 1:
+                parser.error("No unique built-in preset of this length. Select --preset by name "
+                             "instead of using a token total from an earlier corpus.")
+            args.preset = matches[0]
+    if args.append_calibration and not args.preset:
+        parser.error("--append-calibration requires a built-in preset")
     if args.preset:
         required = sum(length for _, length in PRESETS[args.preset])
         if args.length not in (None, required):
